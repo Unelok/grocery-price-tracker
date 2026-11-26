@@ -8,7 +8,8 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from src.pipeline import CSV_PATH, process_all
+from src.analytics import weekly_category_spend, yearly_category_prices
+from src.pipeline import CSV_PATH, ImportFailedError, ImportFailure, refresh_receipts
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -24,21 +25,32 @@ st.set_page_config(
 # Data loading
 # ---------------------------------------------------------------------------
 
-@st.cache_data(show_spinner="Parsing receipt PDFs …")
-def load_data() -> pd.DataFrame:
-    """Return the consolidated items DataFrame, rebuilding from PDFs if needed."""
-    if CSV_PATH.exists():
-        df = pd.read_csv(CSV_PATH, parse_dates=["date"])
+@st.cache_data(show_spinner=False, max_entries=2)
+def load_data(path: str, revision: tuple[int, int, int]) -> pd.DataFrame:
+    """Cache CSV reads by path, modification time, size, and file identity."""
+    return pd.read_csv(Path(path), parse_dates=["date"])
+
+
+def refresh_data(*, force: bool = False) -> None:
+    """Import receipts and retain diagnostics, not a second copy of the data."""
+    failures: tuple[ImportFailure, ...] = ()
+    warnings: tuple[str, ...] = ()
+    try:
+        with st.spinner("Refreshing receipt PDFs …"):
+            result = refresh_receipts(output=CSV_PATH, force=force)
+    except ImportFailedError as error:
+        level, message = "error", f"Last refresh failed: {error}"
+        failures, warnings = error.failures, error.warnings
+    except OSError as error:
+        level, message = "error", f"Last refresh failed: {error}"
     else:
-        df = process_all()
-    return df
-
-
-def refresh_data() -> pd.DataFrame:
-    """Force re-parse all PDFs."""
-    df = process_all()
-    load_data.clear()
-    return df
+        failures, warnings = result.failures, result.warnings
+        level = "warning" if failures else "success"
+        message = (
+            f"Last refresh: {result.parsed} parsed, {result.reused} reused, "
+            f"{len(failures)} failed; {len(result.data)} line-items saved."
+        )
+    st.session_state["import_notice"] = (level, message, warnings, failures)
 
 
 # ---------------------------------------------------------------------------
@@ -47,11 +59,43 @@ def refresh_data() -> pd.DataFrame:
 
 st.sidebar.title("🛒 Grocery Price Tracker")
 
-if st.sidebar.button("🔄 Re-parse all PDFs"):
-    df = refresh_data()
-    st.sidebar.success(f"Parsed {df['order_number'].nunique()} receipts")
-else:
-    df = load_data()
+refresh_clicked = st.sidebar.button("🔄 Refresh receipts", key="refresh_receipts")
+rebuild_clicked = st.sidebar.button("🔄 Re-parse all PDFs", key="rebuild_receipts")
+if refresh_clicked or rebuild_clicked or not CSV_PATH.exists():
+    refresh_data(force=rebuild_clicked)
+
+if notice := st.session_state.get("import_notice"):
+    level, message, warnings, failures = notice
+    if level == "error":
+        st.sidebar.error(message)
+        if CSV_PATH.exists():
+            st.sidebar.warning("Showing the saved snapshot; the last dashboard refresh failed.")
+    elif level == "warning":
+        st.sidebar.warning(message)
+    else:
+        st.sidebar.success(message)
+    for warning in warnings:
+        st.sidebar.warning(warning)
+    for failure in failures:
+        st.sidebar.text(f"Skipped {failure.path}: {failure.message}")
+
+if not CSV_PATH.exists():
+    st.error("No receipt data is available. Add PDFs to factures/ and use Refresh receipts.")
+    st.stop()
+
+try:
+    csv_path = CSV_PATH.resolve()
+    csv_stat = csv_path.stat()
+    df = load_data(
+        str(csv_path), (csv_stat.st_mtime_ns, csv_stat.st_size, csv_stat.st_ino)
+    )
+except (OSError, ValueError) as error:
+    st.error(f"Cannot read receipt data: {error}. Use Refresh receipts to rebuild the CSV.")
+    st.stop()
+
+if df.empty:
+    st.error("The saved CSV has no line-items. Add PDFs and use Refresh receipts.")
+    st.stop()
 
 st.sidebar.markdown("---")
 st.sidebar.metric("Receipts", df["order_number"].nunique())
@@ -92,7 +136,8 @@ if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
 if search:
     mask &= df["description"].str.contains(search, case=False, na=False)
 
-filtered = df[mask].copy()
+# Keep RangeIndex for an all-true mask instead of serializing a full index column.
+filtered = df[mask]
 
 # ---------------------------------------------------------------------------
 # KPIs
@@ -150,16 +195,7 @@ st.plotly_chart(fig_cat, width="stretch")
 # 2b. Week-over-week category price evolution
 st.subheader("📅 Category spend — week over week")
 
-weekly = filtered.copy()
-weekly["week"] = weekly["date"].dt.to_period("W").apply(lambda p: p.start_time)
-
-# Total spend per category per week
-cat_weekly = (
-    weekly.groupby(["week", "category"])["total_price"]
-    .sum()
-    .reset_index()
-    .rename(columns={"total_price": "weekly_spend"})
-)
+cat_weekly = weekly_category_spend(filtered)
 
 fig_weekly = px.line(
     cat_weekly,
@@ -190,9 +226,7 @@ with st.expander("📋 Weekly spend table (€)"):
 # 2c. Year-over-year category price evolution (2024 → 2026)
 st.subheader("📆 Category price evolution — 2024 vs 2026")
 
-yoy = filtered.copy()
-yoy["year"] = yoy["date"].dt.year
-avg_by_year = yoy.groupby(["year", "category"])["unit_price"].mean().unstack("year")
+avg_by_year = yearly_category_prices(filtered)
 
 # Keep categories with data in at least 2 years
 years_present = sorted(avg_by_year.columns)
@@ -262,29 +296,34 @@ with col_bar:
 st.markdown("---")
 st.subheader("🔍 Track a specific item's price")
 
-item_options = sorted(filtered["description"].unique())
-selected_item = st.selectbox("Choose an item", item_options, index=0)
+@st.fragment
+def render_item_tracker(items: pd.DataFrame) -> None:
+    item_options = sorted(items["description"].unique())
+    selected_item = st.selectbox("Choose an item", item_options, index=0)
 
-item_df = filtered[filtered["description"] == selected_item].copy()
-if not item_df.empty:
-    fig_item = px.line(
-        item_df,
-        x="date",
-        y="unit_price",
-        markers=True,
-        labels={"date": "Date", "unit_price": "Unit price (€)"},
-        title=f"Price history – {selected_item}",
-    )
-    fig_item.update_layout(hovermode="x unified")
-    st.plotly_chart(fig_item, width="stretch")
+    item_df = items[items["description"] == selected_item]
+    if not item_df.empty:
+        fig_item = px.line(
+            item_df,
+            x="date",
+            y="unit_price",
+            markers=True,
+            labels={"date": "Date", "unit_price": "Unit price (€)"},
+            title=f"Price history – {selected_item}",
+        )
+        fig_item.update_layout(hovermode="x unified")
+        st.plotly_chart(fig_item, width="stretch")
 
-    delta = item_df["unit_price"].iloc[-1] - item_df["unit_price"].iloc[0]
-    pct = (delta / item_df["unit_price"].iloc[0]) * 100 if item_df["unit_price"].iloc[0] else 0
-    st.metric(
-        "Price change (first → last)",
-        f"{item_df['unit_price'].iloc[-1]:.2f} €",
-        f"{delta:+.2f} € ({pct:+.1f}%)",
-    )
+        delta = item_df["unit_price"].iloc[-1] - item_df["unit_price"].iloc[0]
+        pct = (delta / item_df["unit_price"].iloc[0]) * 100 if item_df["unit_price"].iloc[0] else 0
+        st.metric(
+            "Price change (first → last)",
+            f"{item_df['unit_price'].iloc[-1]:.2f} €",
+            f"{delta:+.2f} € ({pct:+.1f}%)",
+        )
+
+
+render_item_tracker(filtered)
 
 # 5. Price movers — biggest increases / decreases
 st.markdown("---")

@@ -13,4 +13,4 @@ dependencies = [
 ]
 
 [project.scripts]
-parse = "src.pipeline:process_all"
+parse = "src.pipeline:main"
